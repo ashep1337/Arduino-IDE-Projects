@@ -1,0 +1,173 @@
+# Corrected Home Assistant package: Universal Media Player + template sensors/number.
+# Replaces the previous template media_player package; no ESP32 changes required.
+# Copy this entire file to /config/packages/esp32_audio.yaml, replacing its contents.
+# Keep your existing homeassistant: packages: configuration.
+# Change BOTH occurrences of 10.0.88.67 if the ESP32 has a different IP.
+# Main entity: media_player.esp32_audio (existing dashboard card stays valid).
+# Universal does not provide our standalone song timeline; use number.esp32_audio_seek
+# and sensor.esp32_audio_track, included in the accompanying dashboard card.
+
+sensor:
+- platform: rest
+  name: ESP32 Audio Status
+  unique_id: esp32_sound_machine_http_status
+  resource: http://10.0.88.67/api/status
+  scan_interval: 2
+  timeout: 5
+  value_template: '{{ value_json.state }}'
+  json_attributes:
+  - mode
+  - source
+  - file
+  - vol
+  - pos
+  - dur
+  - audioReady
+  - busy
+  - rain
+  - firmware
+  - message
+rest_command:
+  esp32_audio_http:
+    url: http://10.0.88.67/api/{{ endpoint }}{{ query | default('') }}
+    method: post
+    timeout: 5
+script:
+  esp32_audio_request:
+    alias: ESP32 Audio API request
+    mode: queued
+    max: 20
+    fields:
+      endpoint:
+        description: API endpoint, such as play, pause or volume.
+        required: true
+      query:
+        description: Optional URL query beginning with a question mark.
+        default: ''
+    sequence:
+    - action: rest_command.esp32_audio_http
+      data:
+        endpoint: '{{ endpoint }}'
+        query: '{{ query | default('''') }}'
+      response_variable: reply
+    - if: '{{ reply.status | int != 202 }}'
+      then:
+      - stop: 'ESP32 rejected the command (HTTP {{ reply.status }}): {{ reply.content }}'
+        error: true
+    - delay:
+        milliseconds: 300
+    - action: homeassistant.update_entity
+      target:
+        entity_id: sensor.esp32_audio_status
+  esp32_audio_seek:
+    alias: ESP32 Audio seek
+    mode: restart
+    fields:
+      seek_position:
+        required: true
+        description: Position in seconds.
+    sequence:
+    - condition: template
+      value_template: "{{ state_attr('sensor.esp32_audio_status', 'mode') == 'music'\n   and (state_attr('sensor.esp32_audio_status', 'dur') | int(0)) > 0 }}"
+    - action: script.esp32_audio_request
+      data:
+        endpoint: seek
+        query: '{%- set duration = state_attr(''sensor.esp32_audio_status'', ''dur'') | int(0) -%} ?seconds={{ [0, [seek_position | int(0), duration - 1, 65535] | min] | max }}'
+  esp32_audio_play_file:
+    alias: ESP32 Audio play stored file
+    mode: queued
+    fields:
+      media_content_id:
+        required: true
+        description: sd:002.mp3 or flash:bedtime.mp3
+    sequence:
+    - variables:
+        storage: '{{ ''flash'' if media_content_id.startswith(''flash:'') else ''sd'' }}'
+        filename: "{{ media_content_id.split(':', 1)[1]\n   if media_content_id.startswith(('sd:', 'flash:')) else media_content_id }}"
+    - action: script.esp32_audio_request
+      data:
+        endpoint: play
+        query: ?source={{ storage }}&file={{ filename | urlencode }}
+template:
+- sensor:
+  - name: ESP32 Audio Controls
+    unique_id: esp32_sound_machine_controls
+    state: '{%- set current = states(''sensor.esp32_audio_status'') -%}
+
+      {%- if current in [''unknown'', ''unavailable''] or state_attr(''sensor.esp32_audio_status'', ''audioReady'') != true -%}
+
+      unavailable
+
+      {%- else -%}
+
+      {{ current if current in [''playing'', ''paused''] else ''idle'' }}
+
+      {%- endif -%}'
+    attributes:
+      volume_level: '{{ (state_attr(''sensor.esp32_audio_status'', ''vol'') | float(0)) / 100 }}'
+      is_volume_muted: '{{ state_attr(''sensor.esp32_audio_status'', ''vol'') == 0 }}'
+      source: '{{ ''Rain'' if state_attr(''sensor.esp32_audio_status'', ''mode'') == ''rain'' else ''Music'' }}'
+      source_list: '{{ [''Music'', ''Rain''] }}'
+  - name: ESP32 Audio Track
+    unique_id: esp32_sound_machine_track
+    availability: '{{ has_value(''sensor.esp32_audio_status'') }}'
+    state: '{{ ''Continuous rain'' if state_attr(''sensor.esp32_audio_status'', ''mode'') == ''rain'' else state_attr(''sensor.esp32_audio_status'', ''file'') | default(''No track selected'', true) }}'
+- number:
+  - name: ESP32 Audio Seek
+    unique_id: esp32_sound_machine_seek
+    unit_of_measurement: s
+    step: 1
+    state: '{{ state_attr(''sensor.esp32_audio_status'', ''pos'') | int(0) }}'
+    min: 0
+    max: '{{ [1, [65535, (state_attr(''sensor.esp32_audio_status'', ''dur'') | int(0)) - 1] | min] | max }}'
+    availability: '{{ has_value(''sensor.esp32_audio_status'') and state_attr(''sensor.esp32_audio_status'', ''audioReady'') == true and state_attr(''sensor.esp32_audio_status'', ''mode'') == ''music'' and (state_attr(''sensor.esp32_audio_status'', ''dur'') | int(0)) > 0 }}'
+    set_value:
+    - action: script.esp32_audio_seek
+      data:
+        seek_position: '{{ value }}'
+media_player:
+- platform: universal
+  name: ESP32 Audio
+  unique_id: esp32_sound_machine_http_player
+  device_class: speaker
+  state_template: '{{ states(''sensor.esp32_audio_controls'') }}'
+  commands:
+    media_play:
+      action: script.esp32_audio_request
+      data:
+        endpoint: play
+    media_pause:
+      action: script.esp32_audio_request
+      data:
+        endpoint: pause
+    media_stop:
+      action: script.esp32_audio_request
+      data:
+        endpoint: stop
+    media_next_track:
+      action: script.esp32_audio_request
+      data:
+        endpoint: next
+    media_previous_track:
+      action: script.esp32_audio_request
+      data:
+        endpoint: prev
+    volume_set:
+      action: script.esp32_audio_request
+      data:
+        endpoint: volume
+        query: ?v={{ ((volume_level | float(0)) * 100) | round(0) | int }}
+    select_source:
+      action: script.esp32_audio_request
+      data:
+        endpoint: mode
+        query: ?mode={{ 'rain' if source == 'Rain' else 'music' }}
+    play_media:
+      action: script.esp32_audio_play_file
+      data:
+        media_content_id: '{{ media_content_id }}'
+  attributes:
+    volume_level: sensor.esp32_audio_controls|volume_level
+    is_volume_muted: sensor.esp32_audio_controls|is_volume_muted
+    source: sensor.esp32_audio_controls|source
+    source_list: sensor.esp32_audio_controls|source_list

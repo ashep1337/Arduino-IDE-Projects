@@ -1,0 +1,35 @@
+# Paste into a dashboard card's YAML editor, NOT packages/esp32_audio.yaml.
+# HTTPS cannot embed the ESP32's HTTP page. The upload button opens that page
+# separately, where you can choose storage and drag/drop or select files.
+# Your browser/phone must be on the ESP32's network or connected through a VPN.
+# Volume and playback controls still use the existing HA integration.
+type: vertical-stack
+cards:
+  - type: media-control
+    entity: media_player.esp32_audio
+  - type: tile
+    entity: media_player.esp32_audio
+    name: Volume and mode
+    icon: mdi:speaker
+    features_position: bottom
+    features:
+      - type: media-player-volume-slider
+        show_mute_button: false
+      - type: media-player-source
+        sources:
+          - Music
+          - Rain
+  - type: entities
+    entities:
+      - entity: sensor.esp32_audio_track
+        name: Current track
+      - entity: number.esp32_audio_seek
+        name: Position (seconds)
+  - type: button
+    name: Upload music — opens ESP32 uploader
+    icon: mdi:upload
+    tap_action:
+      action: url
+      url_path: http://10.0.88.67/#storage
+    hold_action:
+      action: none
