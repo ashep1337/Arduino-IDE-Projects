@@ -63,8 +63,8 @@ struct SavedPlayback {
   uint32_t position = 0;
 };
 
-const char* WIFI_SSID = "The Shephards ";
-const char* WIFI_PASS = "Mtio1233";
+const char* WIFI_SSID = "WIFI_CREDS";
+const char* WIFI_PASS = "WIFI_CREDS";
 
  
 // Fallback access point if the router can't be reached (then browse to http://192.168.4.1)
