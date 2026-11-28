@@ -1,10 +1,11 @@
 # ESP32-S3 audio player and rain sound machine
 
 Build a standalone speaker that plays music from a microSD card or the ESP32's
-onboard flash, generates continuous rain, and can be controlled from buttons,
-a web browser, or Home Assistant. Audio files can be uploaded over Wi-Fi.
+onboard flash, streams audio from a URL, and generates continuous rain. Control
+it from buttons, a web browser, or Home Assistant. Audio files can be uploaded
+over Wi-Fi, and Internet stations can be saved as favorites.
 
-This guide covers firmware **simple-player-v2.3**. The rain is synthesized live;
+This guide covers firmware **simple-player-v2.5**. The rain is synthesized live;
 there is no 60-second recording to repeat and no rain file to install. Home
 Assistant is optional: the buttons and web interface work without it.
 
@@ -23,10 +24,12 @@ Follow sections 1–7 for the player. Continue to section 8 for Home Assistant.
 | Power | Regulated **5 V** supply with enough capacity for Wi-Fi and speaker peaks; 2 A is a practical starting point for this build. |
 | Assembly | Short signal wires, suitable power wires, soldered headers and a reliable distribution board or soldered connections. A multimeter helps check connections. |
 | Computer | Arduino IDE 2.x, a USB **data** cable, and a browser. |
-| Network | A 2.4 GHz Wi-Fi network for normal network/HA use, or the ESP32's fallback hotspot for standalone use. |
+| Network | A 2.4 GHz Wi-Fi router for network/HA use and Internet streaming, or the ESP32's fallback hotspot for standalone local music/rain. |
 | Optional | Home Assistant, tested in this setup with 2026.11-era configuration; a local 470 µF capacitor rated at least 10 V for amplifier supply decoupling. |
 
-The microSD card/breakout is optional if you only want onboard music and rain.
+The microSD card/breakout is optional if you only want onboard music, rain, or
+Internet audio. Streaming uses the same ESP32 and amplifier; no new wiring or
+additional hardware is required.
 The current design uses the ESP32 to decode audio and the MAX98357A to drive the
 speaker. It does **not** use the earlier MP3-TF-16P/DFPlayer module, its BUSY pin,
 UART connections, or USB-host wiring.
@@ -38,6 +41,8 @@ esp32s3_sd_audio_player/
 ├── esp32s3_sd_audio_player.ino
 ├── player_controls.h
 ├── continuous_rain.h
+├── internet_presets.h
+├── wifi_setup.h
 ├── README.md
 ├── home_assistant/
 │   ├── esp32_audio.yaml
@@ -95,7 +100,7 @@ for the amplifier's electrical specifications.
 | Function | Wiring |
 | --- | --- |
 | Volume | GPIO1 → normally-open button → GND |
-| Music / Rain | GPIO2 → normally-open button → GND |
+| Music / Rain / Internet | GPIO2 → normally-open button → GND |
 
 The firmware enables internal pull-ups, so no external button resistors are
 required. A four-leg tactile switch normally has two permanently connected pairs;
@@ -135,7 +140,9 @@ that need to be removed for normal USB flashing.
    ```
 
 3. Open **Boards Manager**, find **esp32 by Espressif Systems**, select version
-   **3.3.8**, and install it. This is the version used for the working build.
+   **3.3.8**, and install it. This was the original hardware-tested baseline.
+   Firmware v2.5 is also compile-checked with the currently installed **4.0.0**
+   core; keep your working core version when upgrading an existing player.
    The official [Arduino-ESP32 installation guide](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html)
    covers board-package installation.
 4. Install **ESP32-audioI2S by schreibfaul1, version 4.0.1**. If the matching
@@ -143,9 +150,9 @@ that need to be removed for normal USB flashing.
    [4.0.1 release](https://github.com/schreibfaul1/ESP32-audioI2S/releases/tag/4.0.1)
    and use **Sketch → Include Library → Add .ZIP Library**. The installed library
    in the working setup reports its name as `ESP32-audioI2S-master`.
-5. Open `esp32s3_sd_audio_player.ino`. WiFi, WebServer, SD, FFat and the I2S
-   driver come with the ESP32 board package; do not install unrelated libraries
-   with similar names. The two project headers stay beside the sketch.
+5. Open `esp32s3_sd_audio_player.ino`. WiFi, WebServer, SD, FFat, Preferences
+   and the I2S/DNS drivers come with the ESP32 board package; do not install unrelated libraries
+   with similar names. All four project headers stay beside the sketch.
 
 Use the matching versions first. The sketch relies on this audio library's
 volume-curve and playback APIs; a different `Audio.h` is not interchangeable.
@@ -154,32 +161,75 @@ to confirm it selected ESP32-audioI2S. There is no bundled decoder replacement.
 
 ## 4. Configure Wi-Fi and Arduino board settings
 
-Near the top of the `.ino`, replace the values of these existing constants:
+**Router credentials are entered in the web UI, not in the sketch.** There are
+no `WIFI_SSID` or `WIFI_PASS` constants to fill in. On the first upload of v2.5,
+configure Wi-Fi once using the hotspot below; credentials from older hardcoded
+firmware are not automatically imported.
 
-```cpp
-const char* WIFI_SSID = "YOUR_2_4_GHZ_NETWORK";
-const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
-```
+### First-time Wi-Fi setup
 
-Match spaces and capitalization exactly. Do not add a trailing space unless it
-is part of the actual SSID. These credentials are compiled into the firmware:
-you do **not** have to enter them after every power cycle, and this sketch does
-not have a Wi-Fi credential setup portal. To change them, edit and upload again.
+1. Flash the sketch with the settings below, then power or reset the ESP32.
+2. Join its **`ESP32-Audio`** Wi-Fi hotspot using password **`12345678`**. Stay
+   connected if your phone warns that this network has no Internet.
+3. A setup page may open automatically. Otherwise browse to
+   **`http://192.168.4.1/wifi`**; use HTTP, not HTTPS.
+4. Choose **Scan networks**, select your **2.4 GHz** network, or type its SSID
+   manually for a hidden network. Enter the password and choose **Test & save
+   Wi-Fi**. Select **Open network** only for a network that has no password.
+5. Wait for the connection result. Successful settings are saved to ESP32
+   nonvolatile storage (NVS). The page shows the player's new network address.
+   Rejoin your usual Wi-Fi network and open that address, or try
+   `http://esp32-audio.local`.
+6. After a successful save, the setup hotspot closes after approximately
+   **30 seconds**. It may also be closed manually once a router connection works.
 
-The defaults for the fallback network are:
+Network names and passwords are case- and space-sensitive; the firmware preserves
+leading/trailing spaces. SSIDs are limited to 32 UTF-8 bytes. Protected-network
+passwords must be 8–63 bytes, or a 64-digit hexadecimal key. The password field is
+masked and cleared after submission; the saved password is never returned by the
+status API. Changing networks can briefly disconnect your browser as the radio
+changes channel. Rejoin the setup hotspot if necessary, or use the new router IP.
+
+### Change Wi-Fi or recover access
+
+- Open **Wi-Fi settings** at the top of the player page, or browse to `/wifi` at
+  its current address. Test and save a replacement network there.
+- New credentials are held in RAM until the connection test succeeds. If a test
+  fails, the previous saved credentials remain intact and the ESP32 attempts to
+  restore that connection. The setup hotspot stays available for another try.
+- At boot the player tries its saved network in the background. If it cannot
+  connect after about 15 seconds, it opens the setup hotspot and continues trying
+  the saved network. Runtime connection loss also triggers reconnection and
+  hotspot recovery if needed. Local music, rain and buttons do not wait for the
+  connection attempt to finish.
+- To force setup, **hold the external GPIO2 mode button while powering on or
+  pressing RESET/EN**, and release it after the hotspot appears. This opens setup
+  while retaining the saved profile, music and station favorites. When the saved
+  router is reachable, it can remain connected alongside the setup hotspot.
+- A forced setup hotspot stays open until you close it or successfully save a
+  network. Normal recovery hotspots close after the restored connection has had
+  a 30-second grace period.
+- If the page says it connected but could not save, the previous saved profile
+  is still retained. Re-enter the password and test/save again; do not format the
+  music filesystem to fix a settings-write problem.
+
+Wi-Fi credentials survive power loss and normal firmware uploads with erase-all
+disabled. **Initialize ESP32 storage** only formats the separate onboard audio
+filesystem, so it does not erase Wi-Fi or station favorites. Full-chip/NVS erasure
+removes the saved settings and returns the player to first-time setup. Internet
+streams are interrupted by a network change; press Play after reconnecting.
+
+The following constants configure device identity and the setup hotspot only;
+they are optional build-time customizations, not router credentials:
 
 | Setting | Default |
 | --- | --- |
-| Hotspot name | `ESP32-Audio` |
-| Hotspot password | `12345678` |
-| Hotspot web address | `http://192.168.4.1` |
-| Local hostname | `http://esp32-audio.local` |
+| `AP_SSID` — setup hotspot | `ESP32-Audio` |
+| `AP_PASS` — setup hotspot password | `12345678` |
+| `MDNS_NAME` — local hostname | `esp32-audio` (`http://esp32-audio.local`) |
 
-Change `AP_PASS` to your own password of at least eight characters before using
-the device. `AP_SSID` and `MDNS_NAME` can also be changed; give separate devices
-different names. Wi-Fi passwords entered in the source will be published if you
-commit that source to a public repository. Remove them before sharing; the sketch
-does not currently implement a separate `secrets.h` include.
+Use a unique hostname when building multiple players. The setup hotspot password
+can be changed through `AP_PASS` before publishing/flashing your own build.
 
 Select **Tools → Board → esp32 → ESP32S3 Dev Module**, then set:
 
@@ -239,7 +289,7 @@ the contents; DRM-protected downloads are not ordinary playable audio files.
    **RESET/EN**, then release BOOT once the upload connects. Retry the upload if
    necessary; many boards enter download mode automatically.
 4. Open **Serial Monitor at 115200 baud** and press RESET/EN if you missed boot.
-5. Confirm the firmware says `simple-player-v2.3` and reports audio ready. The
+5. Confirm the firmware says `simple-player-v2.5` and reports audio ready. The
    N16R8 should make approximately **8 MB PSRAM** available; a zero reported before
    the explicit startup check must be followed by a successful `[MEMORY]`/audio
    readiness result. If the final result is unavailable, use troubleshooting below.
@@ -247,11 +297,11 @@ the contents; DRM-protected downloads are not ordinary playable audio files.
    browser on the same network. The hostname may also work:
    `http://esp32-audio.local`.
 
-If connection to the configured router fails after about 15 seconds, the ESP32
-starts its fallback hotspot. Join `ESP32-Audio` using its configured password,
-stay connected if your phone warns “no internet,” and browse to
-`http://192.168.4.1`. The fallback hotspot is not normally present when the router
-connection succeeds.
+With no saved credentials, the setup hotspot opens immediately once startup
+initialization completes. With saved credentials, a failed connection opens it
+after about 15 seconds. Join `ESP32-Audio`, stay connected if your phone warns
+“no internet,” and open `http://192.168.4.1/wifi`. Follow section 4 to save a
+network. With a successful normal connection, use the printed router IP.
 
 The addresses in the Home Assistant examples use **10.0.88.67** from the original
 build. Your device will usually have a different address. Use the address printed
@@ -260,18 +310,19 @@ by your board, and create a DHCP reservation in your router if integrating HA.
 ## 6. Use the player
 
 The player boots in **Music mode, stopped, at 40% volume**. It does not resume
-the last song or mode automatically after power loss. Start at a low level while
-testing the speaker.
+the last song or mode automatically after power loss. The last Internet URL and
+favorite stations are retained, ready to play when you select Internet. Start at
+a low level while testing the speaker.
 
 ### Web controls
 
 | Control | Behavior |
 | --- | --- |
-| Music / Sound Machine · Rain | Switches between stored audio and continuous rain. |
+| Music / Sound Machine · Rain / Internet | Selects stored audio, continuous rain, or the remembered Internet URL. |
 | Library selector | Chooses **SD card** or **ESP32 storage** for browsing and uploads. Select a file to play from that library. |
-| Play / Pause / Stop | Controls the current track or rain. |
-| Previous / Next | Changes music tracks in the current library, sorted by filename. Natural end-of-track also advances, wrapping after the last song. |
-| Timeline and ±10 s | Seeks within music once the decoder knows its duration. Rain has no seek position. |
+| Play / Pause / Stop | Controls the current source. Internet Pause disconnects; Play reconnects. |
+| Previous / Next | Changes stored music tracks in the current library, sorted by filename. Natural end-of-track also advances, wrapping after the last song. Disabled for rain and Internet. |
+| Timeline and ±10 s | Seeks within stored music once the decoder knows its duration. Disabled for rain and Internet, including streamed podcast episodes. |
 | Volume slider | 0–100%; 0 is mute. It shares the same volume with the physical button. |
 | Delete beside a file | Removes that file from the selected storage after confirmation. |
 | Device & storage | Shows firmware, audio/PSRAM readiness, storage status and button counts. |
@@ -286,8 +337,11 @@ seek approximately. The seek API is limited to 65,535 seconds.
 - **GPIO1:** one press adds 20 percentage points. It clamps to 100%, and the next
   press mutes: `0 → 20 → 40 → 60 → 80 → 100 → 0`. Starting at 50% from the web UI
   gives `50 → 70 → 90 → 100 → 0`. Holding the button does not repeat.
-- **GPIO2:** switches Music ↔ Rain. Returning from rain restores the remembered
-  music track, storage, approximate position and paused state during that session.
+- **GPIO2:** hold during power-on/RESET to force Wi-Fi setup; during normal
+  operation it cycles **Music → Rain → Internet → Music**. Internet is skipped
+  until a URL has been saved using Save & play or Favorite. Returning to Music
+  restores the remembered track, storage, approximate position and paused state
+  during that session. Selecting Internet plays the last saved URL.
 
 Volume uses a shared decibel curve from approximately −40 dB to 0 dB, with hard
 mute at zero. Equal percentage changes will not sound like equal electrical
@@ -299,10 +353,80 @@ Rain is smooth filtered noise with slow intensity changes and no individual
 patter/splash impulses. It runs continuously without a repeating WAV boundary.
 No SD card, onboard music file, or onboard filesystem formatting is needed for
 rain; successful audio initialization is still required. Play/Pause and volume
-work in both modes. Uploading files briefly interrupts either mode.
+work in all three modes. Uploading files briefly interrupts playback.
 
 The firmware removes only the old reserved `/__rain.wav` and `/.rain.tmp` files
 when upgrading from the recorded-rain version. Other uploaded files are retained.
+
+### Internet radio, podcasts and audio URLs
+
+1. Flash **simple-player-v2.5** with the existing board settings, keep erase-all
+   disabled, and refresh the browser. Include `internet_presets.h` beside the
+   sketch when copying the project. No filesystem initialization is needed.
+2. Connect the ESP32 to your Wi-Fi router. The source requires access to the URL's
+   host: Internet access for public stations, or LAN access for a locally hosted
+   stream. The fallback hotspot alone does not provide Internet playback.
+3. Open the ESP32 web UI and select **Internet**. This opens the URL form even
+   before the first station is saved; GPIO2 skips the source until a URL exists.
+4. Paste a **direct audio URL** into **Stream URL**, then choose **Save & play
+   URL**. This saves the URL before attempting playback. A failed station can
+   therefore still be recalled, edited, or retried later.
+5. To keep a quick-select entry, optionally enter a **Station name** and choose
+   **★ Favorite**. Favorite saves the URL and name without starting playback.
+   Choose **Play** beside a favorite to listen; use **✕** to remove it.
+
+Use the audio stream or episode address rather than a station's website, a
+podcast's RSS feed, or a music app's share page. A podcast episode's audio URL is
+usually the enclosure URL in its RSS feed. Public MP3/AAC streams and supported
+remote audio files are starting points; the installed decoder also recognizes
+common radio playlists, subject to its format limitations. A web page or a
+DRM-protected service link does not become playable just because it starts with
+`https://`. This firmware does not browse podcast subscriptions or log into
+commercial streaming services.
+
+For illustration, `https://radio.example/live.mp3` represents a direct stream
+address. It is a placeholder, not a working station; replace it with a real URL.
+
+#### Remembered URL and favorites
+
+- The last URL and up to **10 favorites** are saved in ESP32 nonvolatile settings
+  (NVS), independently of the SD card and onboard music filesystem.
+- **Save & play**, **Favorite**, and playing a favorite each make that URL the
+  remembered URL. Typing alone does not save it. Leaving and reselecting Internet
+  plays the remembered URL; the main Play button can retry a stopped source.
+- The URL field is prefilled with the remembered address after a browser refresh
+  or device restart. Boot itself remains Music/stopped; streaming does not start
+  automatically on power-up.
+- Saving the same URL as a favorite updates its name instead of adding a duplicate.
+  If no name is supplied, its host name is used. Removing a favorite leaves the
+  last URL remembered, so removing it does not necessarily remove Internet from
+  the GPIO2 cycle.
+- URLs are limited to **512 characters**, using `http://` or `https://` and a DNS
+  name or IPv4 address. Percent-encode spaces/non-ASCII characters. URL fragments
+  (`#...`), IPv6 literals, and embedded `user:password@host` credentials are rejected.
+  Station names are limited to **64 UTF-8 bytes**; short names are simplest.
+- Normal firmware updates with erase-all disabled, power cycles, SD removal and
+  **Initialize ESP32 storage** retain these settings. Full-chip/NVS erasure clears
+  them. No settings are written merely because the status page is polling.
+
+#### Playback behavior and connection failures
+
+Volume works as it does for stored music and rain. **Internet Pause disconnects
+from the server; Play reconnects.** Live radio resumes at the current broadcast;
+a streamed podcast or remote file can restart from its beginning. Internet
+seeking, Previous and Next are disabled in this version. Use the favorites list
+to switch stations.
+
+Uploading a file briefly stops a playing stream and reconnects afterward; an
+already paused Internet source stays paused without making a new connection.
+Returning to stored music restores its remembered position/pause state.
+
+If the stream finishes, loses its connection, or produces no audio during the
+startup timeout, the source stops and displays a message. It does not advance
+into the SD playlist or repeatedly reconnect on its own. Check the URL/network
+and press Play to retry. Some providers change stream URLs, require authentication,
+or supply unsupported formats; successfully saving a URL does not confirm that
+it will decode or remain available.
 
 ## 7. Upload files and manage onboard storage
 
@@ -315,7 +439,8 @@ Uploads go to the selected filesystem's root. Duplicate names get a numbered
 suffix instead of replacing an existing file. Each file is limited to **512 MiB**
 and the free space on its destination; onboard flash holds far less than 512 MiB.
 Playback releases its file during an upload, then resumes the previous mode,
-track, approximate position and paused state. Interrupted uploads use a temporary
+track, approximate position and paused state. Playing Internet audio reconnects
+instead of restoring an exact stream position. Interrupted uploads use a temporary
 file and are discarded rather than listed as finished tracks.
 
 An entirely blank onboard FAT partition is initialized automatically. If
@@ -323,7 +448,7 @@ An entirely blank onboard FAT partition is initialized automatically. If
 partition setting is correct and existing onboard files may be erased, choose
 **Initialize ESP32 storage** and confirm. This erases onboard music, not SD files.
 It is a **one-time setup/recovery action**, not something to repeat at each boot.
-Rain does not require this action.
+Rain and Internet station settings do not require this action.
 
 Keep the same partition scheme and keep **Erase All Flash Before Sketch Upload
 disabled** for later firmware uploads. Ordinary uploads with the same layout
@@ -331,6 +456,10 @@ retain the separate onboard audio filesystem. Formatting, full-chip erasure or
 partition changes can lose those files. Keep originals on your computer.
 
 ## 8. Integrate with Home Assistant
+
+Wi-Fi setup in v2.5 does not require a different HA package. Keep the existing
+configuration if the device IP is unchanged; update its address if your new
+network assigns a different IP.
 
 First get the standalone web UI and audio working. The HA package uses the
 existing local HTTP API; no MQTT broker, ESPHome installation or reflashing is
@@ -369,11 +498,11 @@ required. HA and the ESP32 must be able to reach one another on the network.
 
    | Entity | Purpose |
    | --- | --- |
-   | `media_player.esp32_audio` | Playback, volume and Music/Rain source control |
+   | `media_player.esp32_audio` | Playback, volume and Music/Rain/Internet source control |
    | `sensor.esp32_audio_status` | API status and attributes |
    | `sensor.esp32_audio_controls` | State/volume/source mapping for the player |
-   | `sensor.esp32_audio_track` | Current filename or continuous rain |
-   | `number.esp32_audio_seek` | Music position in seconds; unavailable for rain or when duration is unknown |
+   | `sensor.esp32_audio_track` | Current filename, continuous rain, or Internet station label |
+   | `number.esp32_audio_seek` | Stored-music position in seconds; unavailable for rain, Internet or unknown duration |
 
 The scripts `script.esp32_audio_request`, `script.esp32_audio_seek` and
 `script.esp32_audio_play_file` also appear. If HA assigned an entity a suffix
@@ -389,6 +518,33 @@ See the official [package configuration](https://www.home-assistant.io/docs/conf
 [Universal Media Player](https://www.home-assistant.io/integrations/universal/)
 documentation for installation-specific details.
 
+### Upgrade an existing HA setup for Internet
+
+Updating dashboard cards alone does **not** update the player's source list.
+Replace `/config/packages/esp32_audio.yaml` with the current v2.4 file linked
+above, preserving your ESP32's IP address. Check configuration, then perform a
+**full Home Assistant restart** and refresh the dashboard. Keep the ESP32 on
+firmware v2.4 as well.
+
+In HA's States tool, `media_player.esp32_audio` should advertise:
+
+```yaml
+source_list:
+  - Music
+  - Rain
+  - Internet
+```
+
+If Internet is absent there, check the loaded package and restart; changing the
+card cannot add it to the entity. If it is present there but absent in the card,
+remove an old `sources:` filter that lists only Music/Rain, or add Internet to
+that filter. The separate Tile card below automatically uses the entity's list.
+
+HA's **Internet** source recalls the URL saved on the ESP32. Enter URLs and
+manage favorites in the ESP32 web UI; individual station names are not added to
+HA's source dropdown. The updated package also accepts a direct audio URL through
+`media_player.play_media`, as shown below.
+
 ### Add dashboard controls
 
 Dashboard YAML belongs in a **card editor**, not `configuration.yaml`, the
@@ -403,7 +559,7 @@ type: media-control
 entity: media_player.esp32_audio
 ```
 
-Volume slider and Music/Rain selector:
+Volume slider and Music/Rain/Internet selector:
 
 ```yaml
 type: tile
@@ -413,9 +569,6 @@ features:
   - type: media-player-volume-slider
     show_mute_button: false
   - type: media-player-source
-    sources:
-      - Music
-      - Rain
 ```
 
 Set the volume slider to zero to mute. The current package does not provide a
@@ -434,8 +587,9 @@ entities:
 ```
 
 The Universal Media Player does not supply this project's native song timeline
-or full metadata inside the media card. Use the separate seek entity above, or
-the ESP32 web UI for a draggable timeline and file library.
+or full metadata inside the media card. Use the separate seek entity above for
+stored music, or the ESP32 web UI for its timeline, file library and Internet
+favorites. Internet playback does not expose a seekable timeline.
 
 Alternatively, paste the entire
 [dashboard-card.yaml](home_assistant/dashboard-card.yaml) or
@@ -507,9 +661,33 @@ data:
   media_content_id: "sd:002.mp3"
 ```
 
-Use `flash:bedtime.mp3` for onboard audio. Files must already exist; this is not
-an arbitrary URL streaming or text-to-speech receiver. The upload dashboard uses
-the ESP32's uploader rather than a Home Assistant file-upload service.
+Use `flash:bedtime.mp3` for onboard audio. Local files must already exist. For a
+stream, the updated package accepts a direct URL using the standard media action:
+
+```yaml
+action: media_player.play_media
+target:
+  entity_id: media_player.esp32_audio
+data:
+  media_content_id: "https://radio.example/live.mp3"
+  media_content_type: music
+```
+
+Replace that placeholder with a real supported audio URL. This action saves it
+as the last URL and starts Internet playback. To recall the already saved URL:
+
+```yaml
+action: media_player.select_source
+target:
+  entity_id: media_player.esp32_audio
+data:
+  source: Internet
+```
+
+The script `script.esp32_audio_play_file` also accepts a direct HTTP(S) audio URL
+in `media_content_id`, despite its older name. This is URL playback, not a
+text-to-speech service. The upload dashboard uses the ESP32's uploader rather
+than a Home Assistant file-upload service.
 
 ## 9. HTTP API and scripted uploads
 
@@ -519,15 +697,30 @@ All examples below assume the example address; change it for your device.
 | --- | --- | --- |
 | GET | `/api/status` | Current state, volume, track, position, readiness and diagnostics |
 | GET | `/api/files?source=sd` | Root-level library; use `source=flash` for onboard music |
-| POST | `/api/play` | Resume or start the selected music/rain |
+| POST | `/api/play` | Resume or start the selected source; Internet reconnects |
 | POST | `/api/play?source=sd&file=002.mp3` | Play a named stored file |
 | POST | `/api/pause`, `/api/stop` | Pause or stop |
 | POST | `/api/next`, `/api/prev` | Next/previous music track |
 | POST | `/api/volume?v=50` | Set 0–100% volume |
 | POST | `/api/seek?seconds=90` | Seek music, within its duration and the 65,535 s limit |
-| POST | `/api/mode?mode=rain` | Start rain; `mode=music` returns to music |
+| POST | `/api/mode?mode=rain` | Select rain; `mode=music` returns to stored music; `mode=internet` recalls the saved URL |
+| GET | `/api/internet` | Remembered URL, favorites, revision and favorite limit |
+| POST | `/api/internet/play` | Save and play form field `url`; omit it to recall the saved URL |
+| POST | `/api/internet/favorite` | Save/update form fields `url` and optional `name`; also remembers the URL, without starting playback |
+| POST | `/api/internet/unfavorite` | Remove favorite matching form field `url`; the last URL remains saved |
 | POST | `/api/upload?source=sd` | Multipart file upload; use `source=flash` for onboard storage |
 | POST | `/api/delete?source=sd&file=002.mp3` | Delete a stored file |
+| GET | `/api/wifi` | Connection/SSID/IP/signal, setup hotspot and scan status; never includes passwords |
+| POST | `/api/wifi/scan` | Start an asynchronous 2.4 GHz network scan; poll `/api/wifi` for results |
+| POST | `/api/wifi/save` | Queue a connection test using form fields `ssid`, `password`, and `open=0` (protected) or `open=1` (no password) |
+| POST | `/api/wifi/close` | Queue closing the setup hotspot, only when connected to a router |
+
+Wi-Fi save requests must send credentials in the **POST body**, not the URL.
+A 202 response means a test was queued; `/api/wifi` reports the result and whether
+a profile has been saved. The saved password is never sent back to the client.
+Scans and overlapping connection tests are excluded while busy, and Wi-Fi changes
+are rejected during file uploads. Captive-portal DNS is active only while the setup
+hotspot is enabled; `/wifi` always provides a manual setup address.
 
 Example status and volume requests:
 
@@ -535,6 +728,24 @@ Example status and volume requests:
 curl 'http://10.0.88.67/api/status'
 curl -X POST 'http://10.0.88.67/api/volume?v=30'
 ```
+
+Play a URL and save a favorite with URL-encoded form fields. Replace the example
+station URL with a real direct stream; `--data-urlencode` preserves query strings
+containing `&` and other special characters:
+
+```sh
+curl --fail-with-body 'http://10.0.88.67/api/internet/play' \
+  --data-urlencode 'url=https://radio.example/live.mp3'
+curl --fail-with-body 'http://10.0.88.67/api/internet/favorite' \
+  --data-urlencode 'name=My radio station' \
+  --data-urlencode 'url=https://radio.example/live.mp3'
+curl 'http://10.0.88.67/api/internet'
+curl -X POST 'http://10.0.88.67/api/mode?mode=internet'
+```
+
+Favorite changes and play commands return 202 when **queued**, not when confirmed
+saved/connected. Read `/api/status` for a playback or save error and
+`/api/internet` for the resulting saved settings.
 
 Upload one or more files with multipart field **`files`**:
 
@@ -565,7 +776,16 @@ the HTTPS HA dashboard uses an external upload link rather than an HTTP iframe.
 | No music listed | FAT32, correct SPI wiring, files directly at the root, supported filename/format. Refresh the browser; for files copied directly onto a removed card, reboot to rescan the library. |
 | Web UI works but no audio | Device & storage must show audio ready. Check volume/mute, amplifier 5 V and GND, SD/EN to 3V3, BCLK4/LRC5/DIN6, and speaker across the two output terminals. GAIN can float. Test one known-good MP3. |
 | ESP32 storage unavailable | Check FATFS partition selection. Initialize storage only if existing onboard files may be erased. It is not needed for rain or normal repeated boot. |
-| No hotspot | When router connection succeeds there is no fallback hotspot. Use the printed/router IP; wait about 15 s before expecting fallback when connection fails. |
+| Internet button absent in ESP32 UI | Confirm firmware **simple-player-v2.5**, all four project headers, and refresh the browser after flashing. |
+| Internet source skipped by GPIO2 | Save a URL using Save & play or Favorite first. The web Internet button is available before a URL is saved. |
+| Internet URL saved but silent | Confirm router connection and access to the host, a direct supported audio URL, volume/audio readiness, and the displayed error. A station website, podcast RSS feed or subscription-service share page is not the audio URL. Press Play to retry after correcting the problem. |
+| Favorite not added | Check the 10-station limit, 512-character URL and 64-byte name limits. Watch the UI message for NVS save failures; previous saved settings are retained if a write fails. |
+| Internet missing from HA | Install the current **package and cards**, check configuration, fully restart HA, and inspect the entity's `source_list`; remove a card filter that excludes Internet. |
+| No setup hotspot | With a working saved network, use its router IP and Wi-Fi settings. For forced setup, hold GPIO2 while powering on or pressing RESET/EN. If a saved network is unavailable, allow about 15 seconds for fallback. |
+| First v2.5 flash does not join the previous network | Configure once through `ESP32-Audio` → `http://192.168.4.1/wifi`; old hardcoded credentials are not imported. |
+| Wi-Fi test fails | Check the 2.4 GHz SSID, password and significant spaces; the old saved profile remains intact. Rejoin the setup hotspot and try again. |
+| Wi-Fi test succeeds but page goes offline | Use the new network IP shown by the page/Serial, and reconnect your phone to the router or setup hotspot. The hotspot normally closes 30 seconds after a successful save. Update HA's reserved device IP if it changed. |
+| Wi-Fi connected but settings did not save | Re-enter the password and retry Test & save. The previous saved profile is retained; formatting onboard audio does not fix NVS. |
 | Hostname does not resolve | Use the printed IP address. mDNS depends on your network/client; a DHCP reservation avoids changing HA addresses. |
 | Works on USB but not on external power; needs RESET at boot | Measure power at the ESP32 and amplifier, check split breadboard rails/common ground, and check for a slowly rising supply. A reset after power settles is diagnostic, not the intended operating procedure. |
 | Speaker connected or loud changes cause resets, Wi-Fi loss or frozen controls | Check actual voltage at the board under load, amplifier current path and contacts. Lower volume, improve power wiring and add local decoupling if needed. A high current-limit setting does not rule out voltage drops. |
@@ -620,19 +840,32 @@ Before moving the build into an enclosure:
    Listen to rain beyond two minutes to confirm no former 60-second skip.
 5. Power off before removing the SD card. Reboot and verify onboard music and rain
    still work without it. Reinsert the card only with power off.
-6. Test a fresh start on the final power supply, without pressing RESET. Confirm
+6. Test Wi-Fi setup, a failed replacement password, reboot with saved credentials,
+   and holding GPIO2 during power-on for recovery. Confirm music/favorites survive.
+   Test a fresh start on the final power supply, without pressing RESET. Confirm
    Wi-Fi, volume and audio remain responsive at the loudest level you intend to use.
-7. If using HA, test playback, source, volume, seek, and the appropriate uploader
-   from the actual phone/browser you plan to use.
+7. Save a real Internet stream, add/rename a favorite, and use its quick Play
+   button. Check Pause/Play and GPIO2's Music → Rain → Internet cycle. Confirm
+   stored music restores after leaving Internet.
+8. Power-cycle the player, select Internet, and verify the remembered URL and
+   favorites remain. It should boot in Music/stopped, rather than start the stream
+   automatically. Remove a favorite and verify the last URL remains available.
+9. If using HA, test all three sources, volume, stored-music seek, URL playback,
+   and the appropriate uploader from the actual phone/browser you plan to use.
 
 For firmware updates, retain the same board/partition settings and keep copies
 of your music. Playback position, chosen mode and volume are session state, not
-saved preferences. Wi-Fi credentials remain compiled into each uploaded firmware.
+saved preferences. The last Internet URL and favorites are saved separately in
+NVS and survive normal updates; full-chip erasure clears them. Wi-Fi credentials
+are also stored in NVS after a successful setup test and are no longer compiled
+into the firmware.
 
-When publishing a copy, include the `.ino`, both project headers, this README,
+When publishing a copy, include the `.ino`, all four project headers, this README,
 and the `home_assistant` YAML files. Tests are useful to retain. Exclude generated
 build outputs and local backups, and remove real credentials from tracked source
-before committing. The README contains placeholders, not your network password.
+before committing. Old local `.bak` sketch copies may still contain credentials
+from the earlier hardcoded version; keep those backups out of the repository.
+The README contains placeholders, not your network password.
 
 ### Optional development checks
 
@@ -646,10 +879,15 @@ python3 tests/test_commands.py
 python3 tests/test_continuous_rain.py
 python3 tests/test_audio_init.py
 python3 tests/test_storage.py
+python3 tests/test_internet_settings.py
+python3 tests/test_wifi_setup.py
+python3 tests/test_wifi_api.py
 python3 tests/test_web_ui.py
 ```
 
-The checks simulate controls, storage and browser behavior. They do not replace
+The checks simulate controls, storage, Internet settings and browser behavior,
+including persistence, failed connections, favorite limits, source switching,
+Wi-Fi credential rollback, asynchronous scanning, and password-free status data. They do not replace
 listening tests or measurements of the real power, SD and speaker wiring. The
 music library retains I2S0; `continuous_rain.h` uses I2S1 and switches the existing
 GPIO4/5/6 output routing while music is stopped. These hardware-specific details

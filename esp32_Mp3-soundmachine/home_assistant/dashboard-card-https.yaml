@@ -1,7 +1,8 @@
 # Paste into a dashboard card's YAML editor, NOT packages/esp32_audio.yaml.
-# Embedded uploads require opening Home Assistant over local HTTP.
-# For HTTPS/Home Assistant Cloud use dashboard-card-https.yaml instead.
-# Update the ESP32 address below if it changes.
+# HTTPS cannot embed the ESP32's HTTP page. The upload button opens that page
+# separately, where you can choose storage and drag/drop or select files.
+# Your browser/phone must be on the ESP32's network or connected through a VPN.
+# Volume and playback controls still use the existing HA integration.
 type: vertical-stack
 cards:
   - type: media-control
@@ -18,13 +19,18 @@ cards:
         sources:
           - Music
           - Rain
+          - Internet
   - type: entities
     entities:
       - entity: sensor.esp32_audio_track
         name: Current track
       - entity: number.esp32_audio_seek
         name: Position (seconds)
-  - type: iframe
-    title: Music uploads — choose SD card or ESP32 storage
-    url: http://10.0.88.67/#storage
-    aspect_ratio: "140%"
+  - type: button
+    name: Upload music — opens ESP32 uploader
+    icon: mdi:upload
+    tap_action:
+      action: url
+      url_path: http://10.0.88.67/#storage
+    hold_action:
+      action: none

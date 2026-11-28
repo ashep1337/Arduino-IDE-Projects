@@ -1,11 +1,11 @@
-# Corrected Home Assistant package: Universal Media Player + template sensors/number.
-# Replaces the previous template media_player package; no ESP32 changes required.
-# Copy this entire file to /config/packages/esp32_audio.yaml, replacing its contents.
-# Keep your existing homeassistant: packages: configuration.
-# Change BOTH occurrences of 10.0.88.67 if the ESP32 has a different IP.
-# Main entity: media_player.esp32_audio (existing dashboard card stays valid).
-# Universal does not provide our standalone song timeline; use number.esp32_audio_seek
-# and sensor.esp32_audio_track, included in the accompanying dashboard card.
+# ESP32 audio package for simple-player-v2.4: Music / Rain / Internet.
+# Copy to /config/packages/esp32_audio.yaml; preserve existing package loading.
+# Change BOTH occurrences of 10.0.88.67 to your reserved ESP32 address.
+# Restart HA after replacing this package; refresh dashboard cards for Internet source.
+# Internet source recalls the last saved URL. play_media accepts a direct audio URL;
+# favorites are managed in the ESP32 web UI and persist in its NVS settings.
+# This is a Universal Media Player; do not use template: media_player.
+# Use sensor.esp32_audio_track and number.esp32_audio_seek for local-song details.
 
 sensor:
 - platform: rest
@@ -27,6 +27,9 @@ sensor:
   - rain
   - firmware
   - message
+  - lastUrl
+  - activeUrl
+  - connecting
 rest_command:
   esp32_audio_http:
     url: http://10.0.88.67/api/{{ endpoint }}{{ query | default('') }}
@@ -68,26 +71,36 @@ script:
         description: Position in seconds.
     sequence:
     - condition: template
-      value_template: "{{ state_attr('sensor.esp32_audio_status', 'mode') == 'music'\n   and (state_attr('sensor.esp32_audio_status', 'dur') | int(0)) > 0 }}"
+      value_template: "{{ state_attr('sensor.esp32_audio_status', 'mode') == 'music'\n   and (state_attr('sensor.esp32_audio_status', 'dur') |\
+        \ int(0)) > 0 }}"
     - action: script.esp32_audio_request
       data:
         endpoint: seek
-        query: '{%- set duration = state_attr(''sensor.esp32_audio_status'', ''dur'') | int(0) -%} ?seconds={{ [0, [seek_position | int(0), duration - 1, 65535] | min] | max }}'
+        query: '{%- set duration = state_attr(''sensor.esp32_audio_status'', ''dur'') | int(0) -%} ?seconds={{ [0, [seek_position | int(0), duration
+          - 1, 65535] | min] | max }}'
   esp32_audio_play_file:
     alias: ESP32 Audio play stored file
     mode: queued
     fields:
       media_content_id:
         required: true
-        description: sd:002.mp3 or flash:bedtime.mp3
+        description: sd:002.mp3, flash:bedtime.mp3, or a direct http(s) audio URL (up to 512 characters).
     sequence:
-    - variables:
-        storage: '{{ ''flash'' if media_content_id.startswith(''flash:'') else ''sd'' }}'
-        filename: "{{ media_content_id.split(':', 1)[1]\n   if media_content_id.startswith(('sd:', 'flash:')) else media_content_id }}"
-    - action: script.esp32_audio_request
-      data:
-        endpoint: play
-        query: ?source={{ storage }}&file={{ filename | urlencode }}
+    - choose:
+      - conditions: '{{ media_content_id.startswith((''http://'', ''https://'')) }}'
+        sequence:
+        - action: script.esp32_audio_request
+          data:
+            endpoint: internet/play
+            query: ?url={{ media_content_id | urlencode }}
+      default:
+      - variables:
+          storage: '{{ ''flash'' if media_content_id.startswith(''flash:'') else ''sd'' }}'
+          filename: "{{ media_content_id.split(':', 1)[1]\n   if media_content_id.startswith(('sd:', 'flash:')) else media_content_id }}"
+      - action: script.esp32_audio_request
+        data:
+          endpoint: play
+          query: ?source={{ storage }}&file={{ filename | urlencode }}
 template:
 - sensor:
   - name: ESP32 Audio Controls
@@ -106,12 +119,14 @@ template:
     attributes:
       volume_level: '{{ (state_attr(''sensor.esp32_audio_status'', ''vol'') | float(0)) / 100 }}'
       is_volume_muted: '{{ state_attr(''sensor.esp32_audio_status'', ''vol'') == 0 }}'
-      source: '{{ ''Rain'' if state_attr(''sensor.esp32_audio_status'', ''mode'') == ''rain'' else ''Music'' }}'
-      source_list: '{{ [''Music'', ''Rain''] }}'
+      source: '{{ ''Rain'' if state_attr(''sensor.esp32_audio_status'', ''mode'') == ''rain'' else ''Internet'' if state_attr(''sensor.esp32_audio_status'',
+        ''mode'') == ''internet'' else ''Music'' }}'
+      source_list: '{{ [''Music'', ''Rain'', ''Internet''] }}'
   - name: ESP32 Audio Track
     unique_id: esp32_sound_machine_track
     availability: '{{ has_value(''sensor.esp32_audio_status'') }}'
-    state: '{{ ''Continuous rain'' if state_attr(''sensor.esp32_audio_status'', ''mode'') == ''rain'' else state_attr(''sensor.esp32_audio_status'', ''file'') | default(''No track selected'', true) }}'
+    state: '{{ ''Continuous rain'' if state_attr(''sensor.esp32_audio_status'', ''mode'') == ''rain'' else state_attr(''sensor.esp32_audio_status'',
+      ''file'') | default(''No track selected'', true) }}'
 - number:
   - name: ESP32 Audio Seek
     unique_id: esp32_sound_machine_seek
@@ -120,7 +135,8 @@ template:
     state: '{{ state_attr(''sensor.esp32_audio_status'', ''pos'') | int(0) }}'
     min: 0
     max: '{{ [1, [65535, (state_attr(''sensor.esp32_audio_status'', ''dur'') | int(0)) - 1] | min] | max }}'
-    availability: '{{ has_value(''sensor.esp32_audio_status'') and state_attr(''sensor.esp32_audio_status'', ''audioReady'') == true and state_attr(''sensor.esp32_audio_status'', ''mode'') == ''music'' and (state_attr(''sensor.esp32_audio_status'', ''dur'') | int(0)) > 0 }}'
+    availability: '{{ has_value(''sensor.esp32_audio_status'') and state_attr(''sensor.esp32_audio_status'', ''audioReady'') == true and state_attr(''sensor.esp32_audio_status'',
+      ''mode'') == ''music'' and (state_attr(''sensor.esp32_audio_status'', ''dur'') | int(0)) > 0 }}'
     set_value:
     - action: script.esp32_audio_seek
       data:
@@ -161,7 +177,7 @@ media_player:
       action: script.esp32_audio_request
       data:
         endpoint: mode
-        query: ?mode={{ 'rain' if source == 'Rain' else 'music' }}
+        query: ?mode={{ 'rain' if source == 'Rain' else 'internet' if source == 'Internet' else 'music' }}
     play_media:
       action: script.esp32_audio_play_file
       data:
